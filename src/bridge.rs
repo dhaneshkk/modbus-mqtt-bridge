@@ -67,19 +67,26 @@ pub async fn run(config: AppConfig) -> Result<()> {
     for source in config.sources.iter().cloned() {
         let client = Arc::clone(&mqtt_client);
         let base_topic = config.mqtt.base_topic.clone();
-        tokio::spawn(async move {
-            poll_source_loop(client, &base_topic, source).await;
-        });
+        tokio::spawn(supervise_poll_source(client, base_topic, source));
     }
 
     while let Some(command) = rpc_rx.recv().await {
         // Source lookup happens at execution time to keep channel payload compact.
-        let source = config
+        // A command for an unknown source is a bad message, not a fatal condition:
+        // log it and keep serving the other commands instead of exiting the bridge.
+        let Some(source) = config
             .sources
             .iter()
             .find(|source| source.id == command.source_id)
             .cloned()
-            .ok_or_else(|| anyhow!("received rpc for unknown source '{}'", command.source_id))?;
+        else {
+            warn!(
+                source = command.source_id,
+                point_topic = command.point_topic,
+                "rejecting rpc command for unknown source"
+            );
+            continue;
+        };
 
         if let Err(error) =
             handle_rpc_command(&mqtt_client, &config.mqtt.base_topic, &source, command).await
@@ -275,6 +282,37 @@ fn parse_rpc_payload(bytes: &[u8]) -> Result<Value> {
         Ok(value.clone())
     } else {
         Ok(payload)
+    }
+}
+
+/// Delay before restarting a polling task that panicked.
+const POLL_RESTART_DELAY: Duration = Duration::from_secs(5);
+
+/// Runs a source's polling loop and restarts it if it panics.
+///
+/// Without this, a panic anywhere in one source's poll path silently stopped that
+/// source for the life of the process while the rest of the bridge kept reporting ready.
+async fn supervise_poll_source(client: Arc<AsyncClient>, base_topic: String, source: SourceConfig) {
+    loop {
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let base_topic = base_topic.clone();
+            let source = source.clone();
+            async move { poll_source_loop(client, &base_topic, source).await }
+        });
+        match task.await {
+            // `poll_source_loop` never returns normally.
+            Ok(()) => return,
+            Err(error) => {
+                error!(
+                    source = source.id,
+                    error = %error,
+                    delay_secs = POLL_RESTART_DELAY.as_secs(),
+                    "polling task panicked; restarting"
+                );
+                time::sleep(POLL_RESTART_DELAY).await;
+            }
+        }
     }
 }
 
