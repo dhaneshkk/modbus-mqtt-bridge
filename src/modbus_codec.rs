@@ -67,6 +67,18 @@ pub enum EncodedWrite {
 
 fn decode_registers(point: &PointConfig, registers: &[u16]) -> Result<Value> {
     let count = register_count(point) as usize;
+    // Guard the decoders below against short input so a bad `count` (e.g. `0`, or `1`
+    // for a 32-bit type) becomes an error instead of an index-out-of-bounds panic.
+    let needed = point.fixed_width().map_or(1, usize::from);
+    if count < needed {
+        bail!(
+            "point '{}' count {} is too small for data_type {:?} (needs {})",
+            point.name,
+            count,
+            point.data_type,
+            needed
+        );
+    }
     if registers.len() < count {
         bail!(
             "register response too short for point '{}' (expected {}, got {})",
@@ -145,7 +157,9 @@ fn encode_holding_write(point: &PointConfig, value: &Value) -> Result<EncodedWri
 }
 
 fn join_u32(words: &[u16], encoding: Encoding) -> u32 {
-    let ordered = order_words(words, encoding.word_order);
+    // Callers pass at least two words (checked in `decode_registers`); only the
+    // first two form the value.
+    let ordered = order_words(&words[..2], encoding.word_order);
     // Normalize word order first, then apply byte order inside each 16-bit register.
     let bytes = registers_to_bytes(
         &ordered,

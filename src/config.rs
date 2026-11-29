@@ -70,6 +70,12 @@ impl AppConfig {
             if source.id.trim().is_empty() {
                 bail!("source id must not be empty");
             }
+            // The source id is a single MQTT topic level: `<base>/<source_id>/<point>/set`.
+            // A '/' would shift the level split when decoding `/set` topics, and wildcards
+            // would turn the subscription into a pattern.
+            if source.id.contains(['/', '+', '#']) {
+                bail!("source id '{}' must not contain '/', '+' or '#'", source.id);
+            }
             if !source_ids.insert(source.id.as_str()) {
                 bail!("duplicate source id '{}'", source.id);
             }
@@ -129,6 +135,9 @@ impl AppConfig {
                         point.name
                     );
                 }
+                point
+                    .validate_width()
+                    .with_context(|| format!("source '{}' point '{}'", source.id, point.name))?;
                 if !point_topics.insert(point.topic.as_str()) {
                     bail!(
                         "source '{}' has duplicate point topic '{}'",
@@ -211,6 +220,74 @@ pub struct PointConfig {
     pub offset: Option<f64>,
     #[serde(default)]
     pub retain: Option<bool>,
+}
+
+/// Modbus protocol limit for one coil / discrete-input read (FC 0x01 / 0x02).
+pub const MAX_BITS_PER_READ: u16 = 2000;
+/// Modbus protocol limit for one register read (FC 0x03 / 0x04).
+pub const MAX_REGISTERS_PER_READ: u16 = 125;
+/// Modbus protocol limit for one multi-register write (FC 0x10).
+pub const MAX_REGISTERS_PER_WRITE: u16 = 123;
+
+impl PointConfig {
+    /// Natural register width of fixed-size data types, or `None` for
+    /// variable-width types (`string`, `raw_u16`) that take their width from `count`.
+    pub fn fixed_width(&self) -> Option<u16> {
+        match self.data_type {
+            DataType::Bool | DataType::U16 | DataType::I16 => Some(1),
+            DataType::U32 | DataType::I32 | DataType::F32 => Some(2),
+            DataType::String | DataType::RawU16 => None,
+        }
+    }
+
+    /// Checks that `count` and `address` describe a request the codec can decode
+    /// and the Modbus protocol can carry.
+    pub fn validate_width(&self) -> Result<()> {
+        let is_bits = matches!(self.kind, RegisterKind::Coil | RegisterKind::DiscreteInput);
+        let count = self.count.unwrap_or(self.fixed_width().unwrap_or(1));
+
+        if count == 0 {
+            bail!("count must be greater than 0");
+        }
+        if is_bits {
+            if count > MAX_BITS_PER_READ {
+                bail!(
+                    "count {count} exceeds the Modbus limit of {MAX_BITS_PER_READ} bits per read"
+                );
+            }
+        } else {
+            // Fixed-size numeric types decode exactly their natural width; any other
+            // count would read too few words (previously a panic) or decode the wrong ones.
+            if let Some(width) = self.fixed_width()
+                && count != width
+            {
+                bail!(
+                    "count {count} does not match data_type {:?}, which needs exactly {width} register(s)",
+                    self.data_type
+                );
+            }
+            if count > MAX_REGISTERS_PER_READ {
+                bail!(
+                    "count {count} exceeds the Modbus limit of {MAX_REGISTERS_PER_READ} registers per read"
+                );
+            }
+            if self.access.can_write()
+                && self.kind == RegisterKind::Holding
+                && count > MAX_REGISTERS_PER_WRITE
+            {
+                bail!(
+                    "count {count} exceeds the Modbus limit of {MAX_REGISTERS_PER_WRITE} registers per write"
+                );
+            }
+        }
+        if u32::from(self.address) + u32::from(count) > 0x1_0000 {
+            bail!(
+                "address {} + count {count} runs past the end of the Modbus address space",
+                self.address
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Supported Modbus function groups for read/write operations.

@@ -11,7 +11,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- Config validation now rejects source ids containing `/`, `+` or `#`; point `count` values of 0, counts that do not match a fixed-width `data_type`, counts over the Modbus per-request limits, and points that run past address 65535. Configs that previously loaded may now fail at startup with a message naming the point.
+
 ### Fixed
+
+- A `/set` command for an unknown source no longer stops the bridge; it is logged and skipped.
+- Decoding a 32-bit type with `count: 1`, or any type with `count: 0`, returns an error instead of panicking.
+- A polling task that panics is restarted after 5 seconds instead of stopping that source for the life of the process.
 
 ## [1.0.3] - 2026-11-09
 
