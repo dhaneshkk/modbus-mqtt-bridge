@@ -9,8 +9,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- TLS for the MQTT connection (`mqtt.tls`), using rustls with the aws-lc-rs provider. `key_exchange: hybrid` (default) offers X25519MLKEM768 first with classical fallback; `post_quantum_only` allows only X25519MLKEM768 over TLS 1.3. Optional mutual TLS. `--healthcheck` performs a TLS handshake when TLS is configured.
+- Bridge status topic `<base>/status`: retained `online` on connect, and `offline` as the MQTT last will.
+- Source status topic `<base>/<source>/status`: retained `online` or `stale`, re-published after reconnects.
+- Source-level `read_only: true`: no `/set` subscriptions and no writes for that source, regardless of point `access`.
+
 ### Changed
 
+- **Breaking:** point state payloads are now `{"value", "ts", "quality"}` instead of a bare JSON value. A failed read publishes a `stale` payload with the last good value and its timestamp, once per outage.
+- **Breaking:** point `retain` now defaults to `false` (was `true`).
+- `mqtt.port` defaults to 8883 when `mqtt.tls` is set (1883 otherwise).
+- Config validation rejects the point topic `status` (reserved for the source status), write-only points on `read_only` sources, and a TLS client certificate without its key (or the reverse).
 - Config validation now rejects source ids containing `/`, `+` or `#`; point `count` values of 0, counts that do not match a fixed-width `data_type`, counts over the Modbus per-request limits, and points that run past address 65535. Configs that previously loaded may now fail at startup with a message naming the point.
 
 ### Fixed

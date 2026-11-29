@@ -10,7 +10,9 @@ license = "GPL-3.0-only"
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"] }
 futures = "0.3.34"
-rumqttc = { version = "0.25.1", default-features = false }
+# `use-rustls` brings tokio-rustls with the aws-lc-rs provider, which has the
+# X25519MLKEM768 hybrid post-quantum key exchange (see src/tls.rs).
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9"
@@ -18,3 +20,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-modbus = "0.17.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+rmodbus = "0.13.0"
