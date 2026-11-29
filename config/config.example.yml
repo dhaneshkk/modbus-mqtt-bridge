@@ -1,6 +1,7 @@
 mqtt:
   # MQTT broker the bridge publishes to and subscribes from.
   host: localhost
+  # Defaults to 1883, or 8883 when `tls` is set.
   port: 1883
   client_id: modbus-mqtt-bridge
   username:
@@ -9,6 +10,15 @@ mqtt:
   base_topic: modbus
   keep_alive_secs: 30
   reconnect_delay_secs: 5
+  # TLS for the broker connection. Omit for plain TCP.
+  # tls:
+  #   ca_file: /app/certs/ca.pem
+  #   # Mutual TLS: set both or neither.
+  #   client_cert_file: /app/certs/bridge.pem
+  #   client_key_file: /app/certs/bridge.key
+  #   # hybrid (default): offer X25519MLKEM768 first, fall back to classical groups.
+  #   # post_quantum_only: X25519MLKEM768 and TLS 1.3 only.
+  #   key_exchange: hybrid
 
 logging:
   level: info
@@ -24,6 +34,9 @@ sources:
     request_timeout_ms: 3000
     modbus_retries: 3
     modbus_retry_backoff_ms: 250
+    # Set to true for Fire & Gas, ESD and other safety systems: no writes, no /set
+    # subscriptions, whatever each point's `access` says.
+    read_only: false
     points:
       # Holding register example mapped to a float value.
       - name: example_float
@@ -35,6 +48,8 @@ sources:
         encoding:
           byte_order: big
           word_order: big
+        # Off by default. If on, a failed poll overwrites the retained value with a
+        # `stale` marker.
         retain: true
       # Coil example that can be read and written via the matching `/set` topic.
       - name: example_coil

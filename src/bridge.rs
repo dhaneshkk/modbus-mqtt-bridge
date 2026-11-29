@@ -1,17 +1,18 @@
 use std::{
+    collections::HashMap,
     future::Future,
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use rumqttc::{
-    AsyncClient, ClientError, Event, EventLoop, Incoming, MqttOptions, Publish, QoS,
-    SubscribeReasonCode,
+    AsyncClient, ClientError, Event, EventLoop, Incoming, LastWill, MqttOptions, Publish, QoS,
+    SubscribeReasonCode, TlsConfiguration, Transport,
 };
 use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time};
@@ -21,7 +22,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     config::{AppConfig, PointConfig, RegisterKind, SourceConfig},
     modbus_codec::{EncodedWrite, decode_point, encode_write_payload, register_count},
-    readiness,
+    payload::{PointState, Quality, status},
+    readiness, tls,
 };
 
 /// Internal command payload for MQTT `/set` messages.
@@ -44,19 +46,29 @@ pub struct RpcCommand {
 pub async fn run(config: AppConfig) -> Result<()> {
     let ready = readiness::start().await?;
     // One MQTT client is shared by polling tasks and RPC write handling.
-    let mqtt_options = mqtt_options(&config);
+    let mqtt_options = mqtt_options(&config)?;
     let (mqtt_client, mut event_loop) = AsyncClient::new(mqtt_options, 100);
     let mqtt_client = Arc::new(mqtt_client);
+    // Bumped on every broker ConnAck so polling tasks re-publish their retained source
+    // status after a reconnect (the broker may have lost it).
+    let connections = Arc::new(AtomicU64::new(0));
 
     // MQTT message handling is decoupled via channel: event loop receives, worker handles writes.
     let (rpc_tx, mut rpc_rx) = mpsc::channel::<RpcCommand>(100);
     let event_config = config.clone();
     let event_client = Arc::clone(&mqtt_client);
+    let event_connections = Arc::clone(&connections);
     tokio::spawn(async move {
         // This task must run continuously; rumqttc drives reconnect behavior via poll().
-        if let Err(error) =
-            drive_mqtt_event_loop(event_client, &mut event_loop, rpc_tx, &event_config, &ready)
-                .await
+        if let Err(error) = drive_mqtt_event_loop(
+            event_client,
+            &mut event_loop,
+            rpc_tx,
+            &event_config,
+            &ready,
+            &event_connections,
+        )
+        .await
         {
             ready.store(false, Relaxed);
             error!(error = ?error, "mqtt event loop stopped");
@@ -65,9 +77,24 @@ pub async fn run(config: AppConfig) -> Result<()> {
 
     // Each source gets its own polling loop so slow/broken devices do not block others.
     for source in config.sources.iter().cloned() {
+        if source.read_only {
+            let ignored = source
+                .points
+                .iter()
+                .filter(|point| point.access.can_write())
+                .count();
+            if ignored > 0 {
+                info!(
+                    source = source.id,
+                    points = ignored,
+                    "source is read_only; ignoring write access on its points"
+                );
+            }
+        }
         let client = Arc::clone(&mqtt_client);
-        let base_topic = config.mqtt.base_topic.clone();
-        tokio::spawn(supervise_poll_source(client, base_topic, source));
+        let config = config.clone();
+        let connections = Arc::clone(&connections);
+        tokio::spawn(supervise_poll_source(client, config, source, connections));
     }
 
     while let Some(command) = rpc_rx.recv().await {
@@ -98,20 +125,35 @@ pub async fn run(config: AppConfig) -> Result<()> {
     bail!("mqtt command channel closed")
 }
 
-fn mqtt_options(config: &AppConfig) -> MqttOptions {
+fn mqtt_options(config: &AppConfig) -> Result<MqttOptions> {
     let mut options = MqttOptions::new(
         config.mqtt.client_id.clone(),
         config.mqtt.host.clone(),
-        config.mqtt.port,
+        config.mqtt.port(),
     );
     options.set_keep_alive(Duration::from_secs(config.mqtt.keep_alive_secs));
+    // If the bridge dies or loses its connection, the broker publishes `offline` on the
+    // retained bridge status topic, so subscribers can tell data is no longer live.
+    options.set_last_will(LastWill::new(
+        config.mqtt.bridge_status_topic(),
+        status::OFFLINE,
+        QoS::AtLeastOnce,
+        true,
+    ));
+
+    if let Some(tls) = &config.mqtt.tls {
+        let client_config = tls::client_config(tls)?;
+        options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
+            client_config,
+        )));
+    }
 
     if let Some(username) = &config.mqtt.username {
         // Empty password is allowed when broker only requires username.
         options.set_credentials(username, config.mqtt.password.clone().unwrap_or_default());
     }
 
-    options
+    Ok(options)
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +167,8 @@ fn rpc_subscriptions(config: &AppConfig) -> Vec<RpcSubscription> {
     let mut subscriptions = Vec::new();
     for source in &config.sources {
         for point in &source.points {
-            if !point.access.can_write() {
+            // Read-only sources never get a `/set` subscription, whatever `access` says.
+            if !source.can_write(point) {
                 continue;
             }
             subscriptions.push(RpcSubscription {
@@ -178,13 +221,29 @@ async fn drive_mqtt_event_loop(
     rpc_tx: mpsc::Sender<RpcCommand>,
     config: &AppConfig,
     ready: &AtomicBool,
+    connections: &AtomicU64,
 ) -> Result<()> {
     let subscriptions = rpc_subscriptions(config);
+    let bridge_status_topic = config.mqtt.bridge_status_topic();
+    let mut online_pending = false;
     let mut subscriptions_pending = false;
     let mut next_subscription_index = 0usize;
     let mut subscription_acks = 0;
 
     loop {
+        if online_pending {
+            match client.try_publish(
+                bridge_status_topic.clone(),
+                QoS::AtLeastOnce,
+                true,
+                status::ONLINE,
+            ) {
+                Ok(()) => online_pending = false,
+                // Request queue is full; retry on the next loop iteration.
+                Err(ClientError::TryRequest(_)) => {}
+                Err(error) => warn!(error = ?error, "failed to enqueue bridge online status"),
+            }
+        }
         if subscriptions_pending {
             match enqueue_rpc_subscriptions(&client, &subscriptions, &mut next_subscription_index) {
                 Ok(true) => {
@@ -216,6 +275,8 @@ async fn drive_mqtt_event_loop(
             }
             Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                 info!("connected to mqtt broker");
+                connections.fetch_add(1, Relaxed);
+                online_pending = true;
                 subscriptions_pending = !subscriptions.is_empty();
                 next_subscription_index = 0;
                 subscription_acks = 0;
@@ -292,13 +353,19 @@ const POLL_RESTART_DELAY: Duration = Duration::from_secs(5);
 ///
 /// Without this, a panic anywhere in one source's poll path silently stopped that
 /// source for the life of the process while the rest of the bridge kept reporting ready.
-async fn supervise_poll_source(client: Arc<AsyncClient>, base_topic: String, source: SourceConfig) {
+async fn supervise_poll_source(
+    client: Arc<AsyncClient>,
+    config: AppConfig,
+    source: SourceConfig,
+    connections: Arc<AtomicU64>,
+) {
     loop {
         let task = tokio::spawn({
             let client = Arc::clone(&client);
-            let base_topic = base_topic.clone();
+            let config = config.clone();
             let source = source.clone();
-            async move { poll_source_loop(client, &base_topic, source).await }
+            let connections = Arc::clone(&connections);
+            async move { poll_source_loop(client, config, source, connections).await }
         });
         match task.await {
             // `poll_source_loop` never returns normally.
@@ -316,12 +383,54 @@ async fn supervise_poll_source(client: Arc<AsyncClient>, base_topic: String, sou
     }
 }
 
-async fn poll_source_loop(client: Arc<AsyncClient>, base_topic: &str, source: SourceConfig) {
+/// Per-source polling state kept across cycles.
+#[derive(Default)]
+struct PollState {
+    /// Last state published per point topic, used to build `stale` markers and to
+    /// publish a stale marker only once per outage.
+    points: HashMap<String, PointState>,
+    /// Last source status published, and the broker connection it was published on.
+    status: Option<(&'static str, u64)>,
+}
+
+async fn poll_source_loop(
+    client: Arc<AsyncClient>,
+    config: AppConfig,
+    source: SourceConfig,
+    connections: Arc<AtomicU64>,
+) {
     let interval = Duration::from_millis(source.poll_interval_ms);
+    let mut state = PollState::default();
     loop {
         let started = time::Instant::now();
-        if let Err(error) = poll_source_once(&client, base_topic, &source).await {
-            warn!(source = source.id, error = ?error, "poll cycle failed");
+        let all_good =
+            poll_source_once(&client, &config.mqtt.base_topic, &source, &mut state).await;
+
+        let source_status = if all_good {
+            status::ONLINE
+        } else {
+            status::STALE
+        };
+        let connection = connections.load(Relaxed);
+        // Publish on change, and again after each reconnect in case the broker lost it.
+        if state.status != Some((source_status, connection)) {
+            let topic = config.mqtt.source_status_topic(&source.id);
+            match client
+                .publish(topic.clone(), QoS::AtLeastOnce, true, source_status)
+                .await
+            {
+                Ok(()) => {
+                    if source_status == status::STALE {
+                        warn!(source = source.id, topic, "source marked stale");
+                    } else {
+                        debug!(source = source.id, topic, "source online");
+                    }
+                    state.status = Some((source_status, connection));
+                }
+                Err(error) => {
+                    warn!(source = source.id, error = ?error, "failed to publish source status")
+                }
+            }
         }
 
         let elapsed = started.elapsed();
@@ -332,60 +441,62 @@ async fn poll_source_loop(client: Arc<AsyncClient>, base_topic: &str, source: So
     }
 }
 
+/// Polls every readable point once. Returns `true` if every read succeeded.
 async fn poll_source_once(
     client: &AsyncClient,
     base_topic: &str,
     source: &SourceConfig,
-) -> Result<()> {
+    state: &mut PollState,
+) -> bool {
+    let mut all_good = true;
     for point in &source.points {
         if !point.access.can_read() {
             continue;
         }
 
-        if let Err(error) = poll_point(client, base_topic, source, point).await {
-            warn!(
+        let topic = state_topic(base_topic, &source.id, &point.topic);
+        let next = match read_point(source, point).await {
+            Ok(value) => PointState::good(value),
+            Err(error) => {
+                all_good = false;
+                warn!(
+                    source = source.id,
+                    point = point.name,
+                    error = ?error,
+                    "point poll failed"
+                );
+                let last = state.points.get(&topic);
+                if last.is_some_and(|last| last.quality == Quality::Stale) {
+                    // Already marked stale for this outage; don't repeat it every cycle.
+                    continue;
+                }
+                PointState::stale(last)
+            }
+        };
+
+        match client
+            .publish(
+                topic.clone(),
+                QoS::AtLeastOnce,
+                point.retain(),
+                next.to_json(),
+            )
+            .await
+        {
+            Ok(()) => {
+                debug!(source = source.id, point = point.name, topic, quality = ?next.quality, "published point state");
+                state.points.insert(topic, next);
+            }
+            Err(error) => warn!(
                 source = source.id,
                 point = point.name,
+                topic,
                 error = ?error,
-                "point poll failed"
-            );
+                "failed to publish point state"
+            ),
         }
     }
-
-    Ok(())
-}
-
-async fn poll_point(
-    client: &AsyncClient,
-    base_topic: &str,
-    source: &SourceConfig,
-    point: &PointConfig,
-) -> Result<()> {
-    // Read current value from Modbus and publish the raw JSON value to MQTT.
-    let value = read_point(source, point).await?;
-    let topic = state_topic(base_topic, &source.id, &point.topic);
-
-    client
-        .publish(
-            topic.clone(),
-            QoS::AtLeastOnce,
-            point.retain.unwrap_or(true),
-            serde_json::to_vec(&value)?,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to publish state topic '{}' for source '{}' point '{}'",
-                topic, source.id, point.name
-            )
-        })?;
-    debug!(
-        source = source.id,
-        point = point.name,
-        topic,
-        "published point state"
-    );
-    Ok(())
+    all_good
 }
 
 async fn handle_rpc_command(
@@ -400,7 +511,10 @@ async fn handle_rpc_command(
         .find(|point| point.topic == command.point_topic)
         .ok_or_else(|| anyhow!("unknown point topic '{}'", command.point_topic))?;
 
-    if !point.access.can_write() {
+    if source.read_only {
+        bail!("source '{}' is read_only; refusing write", source.id);
+    }
+    if !source.can_write(point) {
         bail!("point '{}' is not writable", point.name);
     }
 
@@ -417,8 +531,8 @@ async fn handle_rpc_command(
             .publish(
                 topic.clone(),
                 QoS::AtLeastOnce,
-                point.retain.unwrap_or(true),
-                serde_json::to_vec(&value)?,
+                point.retain(),
+                PointState::good(value).to_json(),
             )
             .await
             .with_context(|| {

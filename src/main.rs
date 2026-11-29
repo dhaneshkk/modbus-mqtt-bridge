@@ -8,7 +8,7 @@ use tokio::{
 };
 use tracing_subscriber::{EnvFilter, fmt};
 
-use modbus_mqtt_bridge::{bridge, config::AppConfig, readiness};
+use modbus_mqtt_bridge::{bridge, config::AppConfig, readiness, tls};
 
 // Bundled starter config written on first boot for easier local setup.
 const EXAMPLE_CONFIG: &str = include_str!("../config/config.example.yml");
@@ -71,17 +71,31 @@ async fn run_healthcheck(path: &Path) -> Result<()> {
     let config = AppConfig::load(path)?;
     config.validate()?;
 
+    let port = config.mqtt.port();
+    if let Some(tls) = &config.mqtt.tls {
+        // With TLS, a TCP connect alone would pass even if the certificates or the key
+        // exchange policy are wrong, so complete a real handshake.
+        tls::handshake(
+            tls::client_config(tls)?,
+            &config.mqtt.host,
+            port,
+            Duration::from_secs(3),
+        )
+        .await?;
+        return Ok(());
+    }
+
     // A healthy container should at least be able to resolve and open the MQTT TCP socket.
     time::timeout(
         Duration::from_secs(3),
-        TcpStream::connect((config.mqtt.host.as_str(), config.mqtt.port)),
+        TcpStream::connect((config.mqtt.host.as_str(), port)),
     )
     .await
     .context("mqtt healthcheck timed out")?
     .with_context(|| {
         format!(
             "failed to connect to mqtt broker {}:{}",
-            config.mqtt.host, config.mqtt.port
+            config.mqtt.host, port
         )
     })?;
 

@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -45,8 +49,13 @@ impl AppConfig {
         if self.mqtt.host.trim().is_empty() {
             bail!("mqtt.host must not be empty");
         }
-        if self.mqtt.port == 0 {
+        if self.mqtt.port == Some(0) {
             bail!("mqtt.port must be greater than 0");
+        }
+        if let Some(tls) = &self.mqtt.tls
+            && tls.client_cert_file.is_some() != tls.client_key_file.is_some()
+        {
+            bail!("mqtt.tls.client_cert_file and mqtt.tls.client_key_file must be set together");
         }
         if self.mqtt.client_id.trim().is_empty() {
             bail!("mqtt.client_id must not be empty");
@@ -135,6 +144,24 @@ impl AppConfig {
                         point.name
                     );
                 }
+                // `<base>/<source>/status` carries the source's online/stale state.
+                if point.topic.trim_matches('/') == SOURCE_STATUS_TOPIC {
+                    bail!(
+                        "source '{}' point '{}' topic '{}' is reserved for the source status",
+                        source.id,
+                        point.name,
+                        SOURCE_STATUS_TOPIC
+                    );
+                }
+                // A write-only point on a read-only source could never do anything; this is
+                // almost certainly a config mistake, so refuse it rather than ignore it.
+                if source.read_only && point.access == Access::WriteOnly {
+                    bail!(
+                        "source '{}' is read_only but point '{}' is write_only",
+                        source.id,
+                        point.name
+                    );
+                }
                 point
                     .validate_width()
                     .with_context(|| format!("source '{}' point '{}'", source.id, point.name))?;
@@ -160,8 +187,9 @@ fn topic_has_wildcards(topic: &str) -> bool {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MqttConfig {
     pub host: String,
-    #[serde(default = "default_mqtt_port")]
-    pub port: u16,
+    /// Broker port. Defaults to 1883, or 8883 when `tls` is set.
+    #[serde(default)]
+    pub port: Option<u16>,
     #[serde(default = "default_client_id")]
     pub client_id: String,
     #[serde(default)]
@@ -174,6 +202,68 @@ pub struct MqttConfig {
     pub keep_alive_secs: u64,
     #[serde(default = "default_reconnect_delay_secs")]
     pub reconnect_delay_secs: u64,
+    /// TLS for the broker connection. Plain TCP when absent.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+}
+
+impl MqttConfig {
+    /// Effective broker port.
+    pub fn port(&self) -> u16 {
+        self.port
+            .unwrap_or(if self.tls.is_some() { 8883 } else { 1883 })
+    }
+
+    /// Retained `online` / `offline` topic for the bridge itself; `offline` is the
+    /// MQTT last will, so the broker publishes it when the bridge disconnects uncleanly.
+    pub fn bridge_status_topic(&self) -> String {
+        format!(
+            "{}/{}",
+            self.base_topic.trim_end_matches('/'),
+            BRIDGE_STATUS_TOPIC
+        )
+    }
+
+    /// Retained `online` / `stale` topic for one source.
+    pub fn source_status_topic(&self, source_id: &str) -> String {
+        format!(
+            "{}/{}/{}",
+            self.base_topic.trim_end_matches('/'),
+            source_id,
+            SOURCE_STATUS_TOPIC
+        )
+    }
+}
+
+/// Last topic level of the bridge status topic, `<base_topic>/status`.
+pub const BRIDGE_STATUS_TOPIC: &str = "status";
+/// Last topic level of each source status topic, `<base_topic>/<source_id>/status`.
+pub const SOURCE_STATUS_TOPIC: &str = "status";
+
+/// TLS settings for the MQTT connection.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TlsConfig {
+    /// PEM file with the CA certificate(s) that signed the broker's certificate.
+    pub ca_file: PathBuf,
+    /// PEM client certificate chain, for brokers that require mutual TLS.
+    #[serde(default)]
+    pub client_cert_file: Option<PathBuf>,
+    /// PEM private key for `client_cert_file`.
+    #[serde(default)]
+    pub client_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub key_exchange: KeyExchange,
+}
+
+/// Which TLS key exchange groups to offer the broker.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyExchange {
+    /// X25519MLKEM768 first, classical groups as fallback (TLS 1.3 or 1.2).
+    #[default]
+    Hybrid,
+    /// X25519MLKEM768 only, TLS 1.3 only. Fails against brokers without ML-KEM.
+    PostQuantumOnly,
 }
 
 /// One Modbus TCP endpoint with its polling schedule and points.
@@ -193,8 +283,20 @@ pub struct SourceConfig {
     pub modbus_retries: u32,
     #[serde(default = "default_modbus_retry_backoff_ms")]
     pub modbus_retry_backoff_ms: u64,
+    /// Refuse all writes to this source, whatever its points' `access` says. The bridge
+    /// never subscribes to its `/set` topics. Use for Fire & Gas, ESD and other safety
+    /// systems, so one wrong `access` line cannot make a point writable.
+    #[serde(default)]
+    pub read_only: bool,
     #[serde(default)]
     pub points: Vec<PointConfig>,
+}
+
+impl SourceConfig {
+    /// Whether the bridge may write `point` on this source.
+    pub fn can_write(&self, point: &PointConfig) -> bool {
+        !self.read_only && point.access.can_write()
+    }
 }
 
 /// Mapping definition for one telemetry/control point.
@@ -218,8 +320,19 @@ pub struct PointConfig {
     pub scale: Option<f64>,
     #[serde(default)]
     pub offset: Option<f64>,
+    /// Publish state with the MQTT retain flag. Defaults to `false`: a retained reading
+    /// outlives the bridge, so a late subscriber could take a dead panel's last value
+    /// for a live one. When enabled, failed polls overwrite the retained message with a
+    /// `stale` one.
     #[serde(default)]
     pub retain: Option<bool>,
+}
+
+impl PointConfig {
+    /// Effective retain flag for this point's state topic.
+    pub fn retain(&self) -> bool {
+        self.retain.unwrap_or(false)
+    }
 }
 
 /// Modbus protocol limit for one coil / discrete-input read (FC 0x01 / 0x02).
@@ -380,10 +493,6 @@ pub struct LoggingConfig {
     pub level: String,
     #[serde(default)]
     pub json: bool,
-}
-
-fn default_mqtt_port() -> u16 {
-    1883
 }
 
 fn default_client_id() -> String {
