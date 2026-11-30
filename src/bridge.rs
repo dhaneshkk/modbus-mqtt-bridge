@@ -311,6 +311,19 @@ fn decode_rpc_publish(config: &AppConfig, publish: Publish) -> Result<Option<Rpc
         return Ok(None);
     }
 
+    // The broker sets the retain flag only when it replays a stored message to a new
+    // subscription, i.e. on every (re)connect. A live command arrives without it, even
+    // if its publisher asked for it to be retained. Executing replays would repeat the
+    // last write each time the bridge reconnects, so a write is only ever run live.
+    if publish.retain {
+        warn!(
+            topic = publish.topic,
+            "ignoring retained rpc command; publish /set commands without the retain flag \
+             and clear the retained message on the broker"
+        );
+        return Ok(None);
+    }
+
     // Topics are shaped like `<base>/<source>/<point>/set`, so split only once after the source id.
     let trimmed = publish
         .topic

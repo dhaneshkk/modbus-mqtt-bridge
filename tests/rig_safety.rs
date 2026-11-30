@@ -236,3 +236,81 @@ sources:
         .await;
     bridge.kill();
 }
+
+#[tokio::test]
+#[ignore = "requires a local mosquitto executable"]
+async fn retained_set_commands_are_not_replayed_on_connect() {
+    let broker = Broker::start("retained-set", None).await;
+    let plc = RmodbusDevice::start(1);
+    let yaml = format!(
+        r"
+mqtt: {{ host: 127.0.0.1, port: {}, client_id: retained-set-bridge }}
+sources:
+  - id: plc
+    host: 127.0.0.1
+    port: {}
+    unit_id: 1
+    poll_interval_ms: 100
+    points:
+      - {{ name: setpoint, topic: setpoint, address: 0, kind: holding, data_type: u16, access: read_write }}
+",
+        broker.port, plc.port
+    );
+    let mut watch = Watcher::start("retained-set-watch", broker.port, "modbus/#").await;
+
+    // A command left retained on the broker before the bridge starts.
+    watch
+        .client
+        .publish("modbus/plc/setpoint/set", QoS::AtLeastOnce, true, "11")
+        .await
+        .unwrap();
+    watch
+        .wait_for("modbus/plc/setpoint/set", WAIT, |p| p == "11")
+        .await;
+
+    let mut bridge = BridgeProcess::start(load(&yaml));
+    watch
+        .wait_for("modbus/status", WAIT, |p| p == "online")
+        .await;
+    watch
+        .wait_for("modbus/plc/setpoint", WAIT, |p| json(p)["value"] == 0)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        plc.writes.load(SeqCst),
+        0,
+        "retained command must not run on connect"
+    );
+
+    // A live command still runs, even when its publisher sets retain.
+    watch
+        .client
+        .publish("modbus/plc/setpoint/set", QoS::AtLeastOnce, true, "22")
+        .await
+        .unwrap();
+    watch
+        .wait_for("modbus/plc/setpoint", WAIT, |p| json(p)["value"] == 22)
+        .await;
+    assert_eq!(plc.writes.load(SeqCst), 1);
+
+    // After a restart, the broker replays `22`; it must not be written again.
+    bridge.kill();
+    watch
+        .wait_for("modbus/status", WAIT, |p| p == "offline")
+        .await;
+    plc.set_holding(0, 5);
+    let mut bridge = BridgeProcess::start(load(&yaml));
+    watch
+        .wait_for("modbus/status", WAIT, |p| p == "online")
+        .await;
+    watch
+        .wait_for("modbus/plc/setpoint", WAIT, |p| json(p)["value"] == 5)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        plc.writes.load(SeqCst),
+        1,
+        "reconnect must not replay the last write"
+    );
+    bridge.kill();
+}
