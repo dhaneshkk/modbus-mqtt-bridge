@@ -27,6 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A `/set` command for an unknown source no longer stops the bridge; it is logged and skipped.
 - Decoding a 32-bit type with `count: 1`, or any type with `count: 0`, returns an error instead of panicking.
 - A polling task that panics is restarted after 5 seconds instead of stopping that source for the life of the process.
+- `/set` commands reach the device in the order they were published. Each command used to be queued from its own task, so a quick burst could be written out of order (for example "off" before "on"). If more than 100 commands are waiting, new ones are now dropped and logged as errors instead of blocking the MQTT connection.
 
 ## [1.0.3] - 2026-11-09
 

@@ -15,7 +15,11 @@ use rumqttc::{
     SubscribeReasonCode, TlsConfiguration, Transport,
 };
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::mpsc, time};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc::{self, error::TrySendError},
+    time,
+};
 use tokio_modbus::{client::tcp, prelude::*};
 use tracing::{debug, error, info, warn};
 
@@ -54,7 +58,7 @@ pub async fn run(config: AppConfig) -> Result<()> {
     let connections = Arc::new(AtomicU64::new(0));
 
     // MQTT message handling is decoupled via channel: event loop receives, worker handles writes.
-    let (rpc_tx, mut rpc_rx) = mpsc::channel::<RpcCommand>(100);
+    let (rpc_tx, mut rpc_rx) = mpsc::channel::<RpcCommand>(WRITE_QUEUE_CAPACITY);
     let event_config = config.clone();
     let event_client = Arc::clone(&mqtt_client);
     let event_connections = Arc::clone(&connections);
@@ -124,6 +128,10 @@ pub async fn run(config: AppConfig) -> Result<()> {
 
     bail!("mqtt command channel closed")
 }
+
+/// Write commands waiting for the write worker. Commands beyond this are dropped
+/// (and logged) rather than blocking the MQTT event loop.
+const WRITE_QUEUE_CAPACITY: usize = 100;
 
 fn mqtt_options(config: &AppConfig) -> Result<MqttOptions> {
     let mut options = MqttOptions::new(
@@ -261,14 +269,23 @@ async fn drive_mqtt_event_loop(
             Ok(Event::Incoming(Incoming::Publish(publish))) => {
                 // Forward valid `/set` payloads to the write worker.
                 match decode_rpc_publish(config, publish) {
-                    Ok(Some(command)) => {
-                        let rpc_tx = rpc_tx.clone();
-                        tokio::spawn(async move {
-                            if rpc_tx.send(command).await.is_err() {
-                                warn!("dropping rpc command because write queue is closed");
-                            }
-                        });
-                    }
+                    // Queue in arrival order. A task per command (the old approach) let
+                    // the runtime reorder them, so "on, then off" could reach the
+                    // device as "off, then on". `try_send` keeps the event loop from
+                    // blocking: a stalled loop would miss keep-alives and drop the
+                    // connection, losing every queued command anyway.
+                    Ok(Some(command)) => match rpc_tx.try_send(command) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(command)) => error!(
+                            source = command.source_id,
+                            point_topic = command.point_topic,
+                            capacity = WRITE_QUEUE_CAPACITY,
+                            "dropping rpc command because the write queue is full"
+                        ),
+                        Err(TrySendError::Closed(_)) => {
+                            warn!("dropping rpc command because write queue is closed")
+                        }
+                    },
                     Ok(None) => {}
                     Err(error) => warn!(%error, "rejecting invalid rpc command"),
                 }

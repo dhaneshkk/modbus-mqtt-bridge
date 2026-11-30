@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     thread,
@@ -33,12 +33,15 @@ pub fn free_port() -> u16 {
 
 /// A Modbus TCP device simulated with rmodbus.
 ///
-/// Registers live in `storage`. `writes` counts write frames the device received.
-/// Setting `down` makes the device drop every connection, like a dead panel.
+/// Registers live in `storage`. `writes` counts write frames the device received,
+/// and `write_log` holds the first written holding register's value after each
+/// write, in arrival order. Setting `down` makes the device drop every connection,
+/// like a dead panel.
 pub struct RmodbusDevice {
     pub port: u16,
     pub storage: Arc<RwLock<ModbusStorageSmall>>,
     pub writes: Arc<AtomicUsize>,
+    pub write_log: Arc<Mutex<Vec<u16>>>,
     pub down: Arc<AtomicBool>,
 }
 
@@ -50,11 +53,13 @@ impl RmodbusDevice {
             port,
             storage: Arc::new(RwLock::new(ModbusStorageSmall::default())),
             writes: Arc::new(AtomicUsize::new(0)),
+            write_log: Arc::new(Mutex::new(Vec::new())),
             down: Arc::new(AtomicBool::new(false)),
         };
-        let (storage, writes, down) = (
+        let (storage, writes, log, down) = (
             Arc::clone(&device.storage),
             Arc::clone(&device.writes),
+            Arc::clone(&device.write_log),
             Arc::clone(&device.down),
         );
         thread::spawn(move || {
@@ -64,9 +69,13 @@ impl RmodbusDevice {
                     drop(stream);
                     continue;
                 }
-                let (storage, writes, down) =
-                    (Arc::clone(&storage), Arc::clone(&writes), Arc::clone(&down));
-                thread::spawn(move || serve(stream, unit, &storage, &writes, &down));
+                let (storage, writes, log, down) = (
+                    Arc::clone(&storage),
+                    Arc::clone(&writes),
+                    Arc::clone(&log),
+                    Arc::clone(&down),
+                );
+                thread::spawn(move || serve(stream, unit, &storage, &writes, &log, &down));
             }
         });
         device
@@ -86,6 +95,7 @@ fn serve(
     unit: u8,
     storage: &RwLock<ModbusStorageSmall>,
     writes: &AtomicUsize,
+    log: &Mutex<Vec<u16>>,
     down: &AtomicBool,
 ) {
     loop {
@@ -103,7 +113,12 @@ fn serve(
                 frame.process_read(&*storage.read().unwrap())
             } else {
                 writes.fetch_add(1, SeqCst);
-                frame.process_write(&mut *storage.write().unwrap())
+                let mut storage = storage.write().unwrap();
+                let result = frame.process_write(&mut *storage);
+                log.lock()
+                    .unwrap()
+                    .push(storage.holdings[frame.reg as usize]);
+                result
             };
             if result.is_err() {
                 return;
