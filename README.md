@@ -13,7 +13,7 @@ Polls Modbus TCP devices and publishes register values to MQTT. Writable points 
 | `<base>/status` | yes | `online` once connected. `offline` is the MQTT last will, published by the broker if the bridge disconnects without a clean shutdown. |
 | `<base>/<source>/status` | yes | `online`, or `stale` when any point of the source failed in the latest poll. |
 | `<base>/<source>/<point>` | per point, default no | `{"value": …, "ts": <unix ms>, "quality": "good" \| "stale"}` |
-| `<base>/<source>/<point>/set` | — | Write command. Not subscribed for `read_only` sources. |
+| `<base>/<source>/<point>/set` | must not be | Write command. Retained commands are ignored, so they never replay on reconnect. Not subscribed for `read_only` sources. |
 
 A `stale` point payload carries the last good value and the `ts` of that reading (both `null` if there was never one). It is published once per outage. Treat a value as live only when the bridge is `online`, the source is `online` and the point quality is `good`.
 

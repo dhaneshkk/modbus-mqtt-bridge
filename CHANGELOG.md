@@ -24,6 +24,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Retained `/set` commands are ignored. The broker replays a retained message on every subscribe, so the bridge used to repeat the last write each time it connected or reconnected. Live commands still run, with or without the retain flag.
 - A `/set` command for an unknown source no longer stops the bridge; it is logged and skipped.
 - Decoding a 32-bit type with `count: 1`, or any type with `count: 0`, returns an error instead of panicking.
 - A polling task that panics is restarted after 5 seconds instead of stopping that source for the life of the process.
